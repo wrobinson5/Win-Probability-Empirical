@@ -1,0 +1,475 @@
+---
+title: "Baseball Win Probability on Synthetic Games"
+author: "William Robinson"
+output:
+  html_document:
+    self_contained: true
+    code_folding: hide
+    toc: true
+---
+
+This notebook generates synthetic baseball games, estimates pitch transitions from a training sample, and compares three forecasts on held-out games. All event rates are illustrative.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  error = FALSE,
+  fig.width = 7,
+  fig.height = 4.5,
+  out.width = "95%"
+)
+
+strength <- seq(0.2, 0.8, by = 0.1)
+n_train <- 2400L
+n_test <- 180L
+n_reference <- 5000L
+n_forecast <- 500L
+n_count <- 2000L
+```
+
+## Generate synthetic games
+
+A pitch state contains base occupancy, outs, and the count. Base occupancy is stored as a bit mask, with first, second, and third base represented by 1, 2, and 4. Each destination keeps the runs, outs, bases, and count together.
+
+```{r pitch-rules}
+pitch_states <- expand.grid(
+  bases = 0:7, outs = 0:2, balls = 0:3, strikes = 0:2
+)
+
+state_id <- function(bases, outs, balls, strikes) {
+  1L + bases + 8L * outs + 24L * balls + 96L * strikes
+}
+
+pitch_destinations <- function(state) {
+  bases <- state$bases
+  outs <- state$outs
+  balls <- state$balls
+  strikes <- state$strikes
+
+  first <- as.integer(bitwAnd(bases, 1L) > 0L)
+  second <- as.integer(bitwAnd(bases, 2L) > 0L)
+  third <- as.integer(bitwAnd(bases, 4L) > 0L)
+
+  forced_bases <- 1L + 2L * (first | second) +
+    4L * (third | (first & second))
+  forced_run <- first * second * third
+
+  # Columns are runs, ending bases, outs, balls, and strikes.
+  destination <- rbind(
+    ball = if (balls == 3L) {
+      c(forced_run, forced_bases, outs, 0L, 0L)
+    } else {
+      c(0L, bases, outs, balls + 1L, strikes)
+    },
+    strike = if (strikes == 2L) {
+      c(0L, bases, outs + 1L, 0L, 0L)
+    } else {
+      c(0L, bases, outs, balls, strikes + 1L)
+    },
+    foul = c(0L, bases, outs, balls, min(2L, strikes + 1L)),
+    hit_by_pitch = c(forced_run, forced_bases, outs, 0L, 0L),
+    single = c(third, 1L + 2L * first + 4L * second, outs, 0L, 0L),
+    double = c(second + third, 2L + 4L * first, outs, 0L, 0L),
+    triple = c(first + second + third, 4L, outs, 0L, 0L),
+    home_run = c(1L + first + second + third, 0L, outs, 0L, 0L),
+    out = c(0L, bases, outs + 1L, 0L, 0L),
+    sacrifice = c(third, bases - 4L * third, outs + 1L, 0L, 0L),
+    double_play = c(0L, bases - first, outs + 2L, 0L, 0L)
+  )
+
+  destination[destination[, 3L] >= 3L, 2L] <- 0L
+  destination
+}
+
+destinations <- lapply(seq_len(nrow(pitch_states)), function(i) {
+  pitch_destinations(pitch_states[i, ])
+})
+
+event_probabilities <- function(skill) {
+  ball <- 0.34 + 0.08 * (skill - 0.5)
+  strike <- 0.25 - 0.08 * (skill - 0.5)
+  foul <- 0.17
+  hbp <- 0.007
+  in_play <- 1 - ball - strike - foul - hbp
+
+  single <- 0.20 + 0.12 * (skill - 0.5) +
+    0.012 * (pitch_states$balls - pitch_states$strikes)
+  double <- 0.065 + 0.04 * (skill - 0.5)
+  triple <- 0.015
+  home_run <- 0.04 + 0.06 * (skill - 0.5)
+  out <- 1 - single - double - triple - home_run
+
+  first <- bitwAnd(pitch_states$bases, 1L) > 0L
+  third <- bitwAnd(pitch_states$bases, 4L) > 0L
+  fewer_than_two_outs <- pitch_states$outs < 2L
+  dp <- 0.10 * (first & fewer_than_two_outs)
+  sac <- 0.25 * (third & fewer_than_two_outs) * (1 - dp)
+
+  p <- cbind(
+    ball, strike, foul, hbp,
+    in_play * single, in_play * double, in_play * triple,
+    in_play * home_run, in_play * out * (1 - dp - sac),
+    in_play * out * sac, in_play * out * dp
+  )
+
+  stopifnot(all(p >= 0), max(abs(rowSums(p) - 1)) < 1e-10)
+  p
+}
+
+make_sampler <- function(probabilities) {
+  cdf <- t(apply(probabilities, 1L, cumsum))
+  cdf[, ncol(cdf)] <- 1
+  cdf
+}
+
+make_game <- function(inning = 1L, bottom = FALSE, home = 0L,
+                      away = 0L, bases = 0L, outs = 0L,
+                      balls = 0L, strikes = 0L) {
+  c(inning = inning, bottom = as.integer(bottom),
+    home = home, away = away, bases = bases, outs = outs,
+    balls = balls, strikes = strikes)
+}
+```
+
+The same game engine generates the synthetic observations and plays out fitted-model forecasts. Each synthetic test game has a preselected half-inning snapshot.
+
+```{r game-engine}
+# Pack destinations into an array so live games can advance in a batch.
+destination_array <- array(
+  unlist(destinations, use.names = FALSE),
+  dim = c(11L, 5L, nrow(pitch_states))
+)
+
+play_games <- function(n, start, home_cdf, away_cdf,
+                       snapshot_inning = NULL, snapshot_bottom = NULL,
+                       record_pitches = FALSE) {
+  game <- matrix(rep(start, each = n), nrow = n,
+                 dimnames = list(NULL, names(start)))
+  winner <- rep(NA_integer_, n)
+  snapshots <- game
+  seen <- rep(FALSE, n)
+  history <- if (record_pitches) vector("list", 2500L) else NULL
+  live <- seq_len(n)
+
+  for (pitch in seq_len(2500L)) {
+    if (!length(live)) break
+    g <- game[live, , drop = FALSE]
+    batting_home <- g[, "bottom"] == 1L
+
+    if (!is.null(snapshot_inning)) {
+      take <- !seen[live] &
+        g[, "inning"] == snapshot_inning[live] &
+        batting_home == snapshot_bottom[live]
+      snapshots[live[take], ] <- g[take, , drop = FALSE]
+      seen[live[take]] <- TRUE
+    }
+
+    id <- state_id(g[, "bases"], g[, "outs"],
+                   g[, "balls"], g[, "strikes"])
+    cdf <- away_cdf[id, , drop = FALSE]
+    cdf[batting_home, ] <- home_cdf[id[batting_home], , drop = FALSE]
+    event <- 1L + rowSums(runif(length(live)) >= cdf)
+
+    if (record_pitches) {
+      history[[pitch]] <- cbind(
+        game = live, state = id, event = event,
+        batting_home = as.integer(batting_home)
+      )
+    }
+
+    d <- vapply(seq_len(5L), function(column) {
+      destination_array[cbind(event, column, id)]
+    }, numeric(length(live)))
+    dim(d) <- c(length(live), 5L)
+
+    g[, "home"] <- g[, "home"] + d[, 1L] * batting_home
+    g[, "away"] <- g[, "away"] + d[, 1L] * !batting_home
+    g[, c("bases", "outs", "balls", "strikes")] <- d[, 2:5, drop = FALSE]
+
+    regulation <- g[, "inning"] >= 9L
+    half_over <- g[, "outs"] >= 3L
+    home_ahead <- g[, "home"] > g[, "away"]
+    tied <- g[, "home"] == g[, "away"]
+
+    finished <- regulation & (
+      (batting_home & home_ahead) |
+      (!batting_home & half_over & home_ahead) |
+      (batting_home & half_over & !tied)
+    )
+    winner[live[finished]] <- as.integer(home_ahead[finished])
+
+    advance <- half_over & !finished
+    g[advance, "inning"] <- g[advance, "inning"] + batting_home[advance]
+    g[advance, "bottom"] <- 1L - g[advance, "bottom"]
+    g[advance, c("bases", "outs", "balls", "strikes")] <- 0L
+    game[live, ] <- g
+    live <- live[!finished & g[, "inning"] <= 29L]
+  }
+
+  list(
+    home_win = winner,
+    snapshots = snapshots,
+    seen = seen,
+    pitches = if (record_pitches) do.call(rbind, history) else NULL
+  )
+}
+
+opening <- make_game()
+truth <- lapply(strength, function(skill) {
+  list(
+    home = make_sampler(event_probabilities(skill)),
+    away = make_sampler(event_probabilities(1 - skill))
+  )
+})
+
+set.seed(2026)
+pregame <- vapply(truth, function(model) {
+  games <- play_games(n_reference, opening, model$home, model$away)
+  stopifnot(!anyNA(games$home_win))
+  mean(games$home_win)
+}, numeric(1))
+
+generate_sample <- function(n, seed, missing_probability = 0) {
+  set.seed(seed)
+  group <- sample.int(length(strength), n, replace = TRUE)
+  signal_available <- runif(n) >= missing_probability
+  target_inning <- sample(1:7, n, replace = TRUE)
+  target_bottom <- sample(c(FALSE, TRUE), n, replace = TRUE)
+
+  snapshots <- matrix(NA_real_, n, length(opening),
+                      dimnames = list(NULL, names(opening)))
+  home_win <- rep(NA_integer_, n)
+  pitches <- vector("list", length(strength))
+
+  for (level in seq_along(strength)) {
+    ids <- which(group == level)
+    if (!length(ids)) next
+
+    games <- play_games(
+      length(ids), opening, truth[[level]]$home, truth[[level]]$away,
+      target_inning[ids], target_bottom[ids], record_pitches = TRUE
+    )
+    stopifnot(all(games$seen), !anyNA(games$home_win))
+
+    snapshots[ids, ] <- games$snapshots
+    home_win[ids] <- games$home_win
+    p <- games$pitches
+    game_ids <- ids[p[, "game"]]
+    probability <- ifelse(p[, "batting_home"] == 1L,
+                          pregame[level], 1 - pregame[level])
+
+    pitches[[level]] <- cbind(
+      p,
+      batting_probability = ifelse(signal_available[game_ids],
+                                   probability, NA_real_)
+    )
+  }
+
+  list(
+    snapshots = snapshots, home_win = home_win, group = group,
+    pitches = do.call(rbind, pitches), signal_available = signal_available
+  )
+}
+
+training <- generate_sample(n_train, seed = 2027, missing_probability = 0.20)
+test <- generate_sample(n_test, seed = 2028)
+
+knitr::kable(data.frame(
+  sample = c("Training", "Test"),
+  games = c(n_train, n_test),
+  pitches = c(nrow(training$pitches), nrow(test$pitches)),
+  games_with_signal = c(sum(training$signal_available), n_test)
+))
+```
+
+## Fit empirical transitions
+
+The baseline counts outcomes from all training pitches. The adjusted model weights each pitch according to how close its batting team’s pregame probability is to the target probability. It then adds 200 baseline pseudo-observations per pitch state before normalizing the weighted counts.
+
+```{r fit-models}
+pitches <- training$pitches
+n_states <- nrow(pitch_states)
+n_events <- nrow(destinations[[1L]])
+
+# Each event records a full destination for its starting state.
+cell <- pitches[, "state"] + n_states * (pitches[, "event"] - 1L)
+baseline_counts <- matrix(
+  tabulate(cell, nbins = n_states * n_events),
+  nrow = n_states
+)
+stopifnot(all(rowSums(baseline_counts) > 0L))
+baseline_probability <- baseline_counts / rowSums(baseline_counts)
+baseline <- make_sampler(baseline_probability)
+
+adjusted_sampler <- function(target, bandwidth = 0.15, pooling = 200) {
+  historical <- pitches[, "batting_probability"]
+  available <- !is.na(historical)
+  weights <- exp(-0.5 * ((historical[available] - target) / bandwidth)^2)
+
+  totals <- rowsum(
+    matrix(weights, ncol = 1L), cell[available], reorder = FALSE
+  )
+  weighted <- numeric(n_states * n_events)
+  weighted[as.integer(rownames(totals))] <- totals[, 1L]
+  pooled <- matrix(weighted, nrow = n_states) +
+    pooling * baseline_probability
+
+  make_sampler(pooled / rowSums(pooled))
+}
+
+adjusted <- lapply(pregame, function(p) {
+  list(home = adjusted_sampler(p), away = adjusted_sampler(1 - p))
+})
+
+forecast <- function(state, model, n = n_forecast) {
+  wins <- play_games(n, state, model$home, model$away)$home_win
+  stopifnot(!anyNA(wins))
+  mean(wins)
+}
+
+baseline_model <- list(home = baseline, away = baseline)
+```
+
+## Held-out results
+
+Each model makes one forecast for each test game. The paired bootstrap resamples the game-level differences in Brier loss.
+
+```{r evaluation}
+set.seed(3026)
+predictions <- data.frame(
+  home_win = test$home_win,
+  pregame = pregame[test$group],
+  baseline = NA_real_,
+  adjusted = NA_real_
+)
+
+for (i in seq_len(n_test)) {
+  state <- test$snapshots[i, ]
+  predictions$baseline[i] <- forecast(state, baseline_model)
+  predictions$adjusted[i] <- forecast(state, adjusted[[test$group[i]]])
+}
+
+score <- function(p, y) {
+  safe <- pmin(1 - 1e-6, pmax(1e-6, p))
+  c(
+    Brier = mean((p - y)^2),
+    Log_loss = -mean(ifelse(y == 1L, log(safe), log1p(-safe))),
+    Accuracy = mean((p >= 0.5) == y)
+  )
+}
+
+scores <- t(vapply(
+  predictions[c("pregame", "baseline", "adjusted")],
+  score, numeric(3), y = predictions$home_win
+))
+rownames(scores) <- c("Pregame only", "Baseline MC", "Adjusted MC")
+knitr::kable(scores, digits = 4)
+
+y <- predictions$home_win
+loss_difference <- (predictions$adjusted - y)^2 -
+  (predictions$baseline - y)^2
+
+set.seed(4026)
+bootstrap <- replicate(1000, mean(sample(loss_difference, replace = TRUE)))
+interval <- quantile(bootstrap, c(0.025, 0.975))
+
+knitr::kable(data.frame(
+  contrast = "Adjusted minus baseline",
+  estimate = mean(loss_difference),
+  lower = unname(interval[1L]),
+  upper = unname(interval[2L])
+), digits = 4)
+```
+
+```{r brier-plot}
+blue <- "#2263A6"
+orange <- "#C56B23"
+gray <- "#687786"
+
+height <- scores[, "Brier"]
+position <- barplot(
+  height, col = c(gray, orange, blue), border = NA,
+  ylim = c(0, max(height) * 1.22), ylab = "Brier score"
+)
+text(position, height, sprintf("%.4f", height), pos = 3)
+```
+
+## Opening win probabilities
+
+The starting state is the same at each strength level. Only the adjusted model receives a pregame probability.
+
+```{r opening-plot}
+set.seed(5026)
+opening_baseline <- forecast(opening, baseline_model, n_count)
+opening_adjusted <- vapply(adjusted, function(model) {
+  forecast(opening, model, n_count)
+}, numeric(1))
+
+plot(
+  100 * pregame, 100 * opening_adjusted, type = "b", pch = 19,
+  col = blue, xlim = c(0, 100), ylim = c(0, 100),
+  xlab = "Synthetic pregame reference (%)",
+  ylab = "Estimated home-win probability (%)"
+)
+abline(0, 1, col = gray, lty = 3)
+abline(h = 100 * opening_baseline, col = orange, lwd = 2)
+legend(
+  "topleft", c("Adjusted MC", "Baseline MC", "Equality"),
+  col = c(blue, orange, gray), lty = c(1, 1, 3), bty = "n"
+)
+```
+
+## Calibration
+
+Each point compares the mean forecast and observed home-win rate in a probability bin.
+
+```{r calibration-plot}
+calibration <- function(p, y) {
+  bin <- cut(p, breaks = seq(0, 1, by = 0.1), include.lowest = TRUE)
+  aggregate(cbind(predicted = p, observed = y), list(bin = bin), mean)
+}
+
+base_cal <- calibration(predictions$baseline, y)
+adj_cal <- calibration(predictions$adjusted, y)
+plot(
+  NA_real_, NA_real_, xlim = c(0, 1), ylim = c(0, 1),
+  xlab = "Mean predicted probability", ylab = "Observed home-win rate"
+)
+abline(0, 1, col = gray, lty = 3)
+lines(base_cal$predicted, base_cal$observed, type = "b", pch = 17, col = orange)
+lines(adj_cal$predicted, adj_cal$observed, type = "b", pch = 19, col = blue)
+legend("topleft", c("Baseline MC", "Adjusted MC"),
+       col = c(orange, blue), pch = c(17, 19), lty = 1, bty = "n")
+```
+
+## Count example
+
+The score is tied 3–3 in the bottom of the seventh with one out and a runner on first. The example varies the count and holds the rest of the game state fixed.
+
+```{r count-plot}
+set.seed(6026)
+counts <- expand.grid(balls = 0:3, strikes = 0:2)
+counts$home_wp <- vapply(seq_len(nrow(counts)), function(i) {
+  state <- make_game(
+    inning = 7L, bottom = TRUE, home = 3L, away = 3L,
+    bases = 1L, outs = 1L,
+    balls = counts$balls[i], strikes = counts$strikes[i]
+  )
+  forecast(state, adjusted[[4L]], n_count)
+}, numeric(1))
+
+image(
+  0:3, 0:2, matrix(100 * counts$home_wp, nrow = 4L),
+  col = hcl.colors(40, "Blues 3"), axes = FALSE,
+  xlab = "Balls", ylab = "Strikes"
+)
+axis(1, at = 0:3)
+axis(2, at = 0:2)
+box()
+text(counts$balls, counts$strikes, sprintf("%.1f%%", 100 * counts$home_wp))
+
+wp_30 <- counts$home_wp[counts$balls == 3L & counts$strikes == 0L]
+wp_21 <- counts$home_wp[counts$balls == 2L & counts$strikes == 1L]
+difference_pp <- 100 * (wp_30 - wp_21)
+```
+
+The estimated 3–0 minus 2–1 difference is `r sprintf("%.2f", difference_pp)` percentage points. This example illustrates how the fitted model responds to the count in one synthetic game situation.

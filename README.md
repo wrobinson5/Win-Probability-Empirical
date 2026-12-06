@@ -2,8 +2,6 @@
 
 This R Markdown notebook estimates in-game baseball win probability from simulated pitch-by-pitch data. It compares three forecasts on 180 held-out synthetic games: the pregame probability alone, a baseline Monte Carlo model, and a Monte Carlo model adjusted for pregame team strength.
 
-[Open the R Markdown notebook](synthetic_wp_standalone.Rmd)
-
 ## Run the notebook
 
 1. Open the notebook in RStudio.
